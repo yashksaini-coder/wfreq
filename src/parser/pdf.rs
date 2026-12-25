@@ -1,10 +1,14 @@
 //! Reads PDF files with the `pdf-extract` crate.
 //!
-//! `pdf-extract` panics on, or misreads, some valid PDFs.
-//! [`guarded`] turns those panics into errors.
+//! `pdf-extract` panics on, or misreads, some valid PDFs. [`repair`] changes the
+//! loaded document so it never meets the cases we know about, and [`guarded`]
+//! catches the panics we do not know about yet.
 
 use crate::error::CliError;
-use pdf_extract::{Document, OutputError, PlainTextOutput, output_doc, output_doc_page};
+use pdf_extract::{
+    Dictionary, Document, Object, OutputError, PlainTextOutput, Stream, dictionary, output_doc,
+    output_doc_page,
+};
 use std::cell::Cell;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -16,7 +20,7 @@ pub fn parse(file_path: &Path) -> Result<String, CliError> {
         reason,
     };
 
-    let doc = guarded(|| {
+    let mut doc = guarded(|| {
         let mut doc = Document::load(file_path)?;
         // Many PDFs are encrypted with an empty password, only to restrict printing or editing
         if doc.is_encrypted() {
@@ -25,6 +29,7 @@ pub fn parse(file_path: &Path) -> Result<String, CliError> {
         Ok(doc)
     })
     .map_err(parse_error)?;
+    repair(&mut doc);
 
     let mut text = String::new();
     if guarded(|| output_doc(&doc, &mut PlainTextOutput::new(&mut text))).is_err() {
@@ -85,10 +90,51 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, OutputError>) -> Result<T, String> {
     }
 }
 
+/// Rewrites the parts of a PDF that `pdf-extract` cannot handle.
+fn repair(doc: &mut Document) {
+    let ids: Vec<_> = doc.objects.keys().copied().collect();
+    for id in ids {
+        // Taken out while it is changed, so the rest of the document can still be read
+        let Some(slot) = doc.objects.get_mut(&id) else {
+            continue;
+        };
+        let mut object = std::mem::replace(slot, Object::Null);
+        repair_object(doc, &mut object);
+        doc.objects.insert(id, object);
+    }
+}
+
+fn repair_object(doc: &Document, object: &mut Object) {
+    match object {
+        Object::Array(items) => items.iter_mut().for_each(|o| repair_object(doc, o)),
+        Object::Dictionary(dict) => {
+            dict.iter_mut().for_each(|(_, o)| repair_object(doc, o));
+        }
+        // pdf-extract runs everything a page draws as page commands, even the pixels of
+        // an image. Images hold no text, so swap each one for an empty drawing.
+        Object::Stream(stream) if is_name(&stream.dict, b"Subtype", b"Image") => {
+            *stream = Stream::new(dictionary! { "Subtype" => "Form" }, Vec::new());
+        }
+        Object::Stream(stream) => {
+            stream
+                .dict
+                .iter_mut()
+                .for_each(|(_, o)| repair_object(doc, o));
+        }
+        _ => {}
+    }
+}
+
+fn is_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
+    dict.get(key)
+        .and_then(Object::as_name)
+        .is_ok_and(|n| n == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pdf_extract::{Dictionary, Object, Stream, dictionary};
+    use pdf_extract::{Stream, dictionary};
     use std::path::PathBuf;
 
     fn stream(content: &[u8]) -> Object {
@@ -142,6 +188,25 @@ mod tests {
         let text = parse(path).unwrap();
         std::fs::remove_file(path).unwrap();
         text.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn image_pixels_are_not_run_as_page_commands() {
+        let path = pdf(
+            "image",
+            &[
+                "BT /Plain 10 Tf 50 700 Td (before) Tj ET /Img Do BT /Plain 10 Tf 50 600 Td (after) Tj ET",
+            ],
+            |doc| {
+                // These bytes parse as the "CS" operator without its operand
+                let image = doc.add_object(Stream::new(
+                    dictionary! { "Type" => "XObject", "Subtype" => "Image" },
+                    b"CS\xffCS\xffCS\xff".to_vec(),
+                ));
+                (Dictionary::new(), dictionary! { "Img" => image })
+            },
+        );
+        assert_eq!(words(&path), ["before", "after"]);
     }
 
     #[test]
