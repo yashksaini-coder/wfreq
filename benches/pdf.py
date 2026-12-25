@@ -57,7 +57,8 @@ def words(stderr):
 
 def counts(path):
     """Every word wfreq finds in a file, with its count."""
-    out = subprocess.run([WFREQ, "-f", "csv", "-n", "10000000", path], capture_output=True, text=True).stdout
+    out = subprocess.run([WFREQ, "-f", "csv", "-n", "10000000", path], capture_output=True, text=True,
+                         preexec_fn=limit, timeout=TIMEOUT).stdout
     rows = csv.reader(out.splitlines()[1:])
     return collections.Counter({word: int(n) for _, word, n in rows})
 
