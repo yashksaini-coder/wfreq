@@ -205,6 +205,44 @@ cargo bench   # criterion benchmarks of the counting core
 
 CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the tests, `cargo doc` with warnings denied, and a build on Rust 1.88. There is no `unsafe` code, and `#![forbid(unsafe_code)]` keeps it that way.
 
+## PDF test report
+
+wfreq 0.2.1 on 78 real PDFs: technical books, papers and guides, 704 MB and 28,155 pages in total. `pdftotext` (poppler) read all 78 and is the reference here.
+
+| Result | PDFs |
+| --- | ---: |
+| Read, word count within 2% of `pdftotext` | 59 |
+| Read, word count 2% to 6% off | 3 |
+| Read, but words split into pieces (count 1.5x to 1.9x too high) | 3 |
+| **Crashed** | **13** |
+
+Time and memory on the 65 PDFs that wfreq could read (434 MB, 21,554 pages):
+
+| | wfreq | pdftotext |
+| --- | ---: | ---: |
+| Total time | 77.1 s | 34.1 s |
+| Median time per file | 0.56 s | 0.28 s |
+| Slowest file (4,492 pages) | 11.7 s | 3.0 s |
+| Median peak memory | 25 MiB | 21 MiB |
+| Highest peak memory | 236 MiB | 69 MiB |
+
+46 of the 65 finished in under a second. Overall wfreq took 2.3x as long as `pdftotext`, although its time also includes counting the words.
+
+**Known problems with PDFs**
+
+- **Crashes:** the panics happen inside the PDF libraries ([pdf-extract](https://crates.io/crates/pdf-extract) 0.12.1 and its dependencies), 7 of the 13 at the same line. wfreq does not catch them, so one such PDF also stops a whole folder run with no results.
+- **Split words:** in 3 books, words came out in pieces, so single letters like `e` and `t` topped the list.
+- **Workaround:** `pdftotext book.pdf - | wfreq -`
+
+<details>
+<summary>Setup and how to run it yourself</summary>
+
+- Fastest of 3 runs per file, each file in its own process, one at a time. Files that crashed were run once.
+- **Machine:** Intel Core i7-13620H, 23 GiB RAM, Linux 7.3.10, rustc 1.100.1, pdftotext 26.11.0.
+- **Run it on your own PDFs** (Linux, needs python3, pdftotext and pdfinfo): `cargo build --release && python3 benches/pdf.py <folder>`. It prints a summary and writes the numbers for each file to `target/bench/pdf.csv`.
+
+</details>
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
