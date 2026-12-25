@@ -156,15 +156,20 @@ fn expand_width_ranges(doc: &Document, font: &mut Dictionary, budget: &mut usize
         return;
     };
     let old: Vec<&Object> = old.iter().map(|o| deref(doc, o)).collect();
-    let mut new: Vec<Object> = Vec::with_capacity(old.len());
+    let mut new: Vec<Object> = Vec::new();
+    let mut has_ranges = false;
     let mut rest = &old[..];
     loop {
         rest = match rest {
-            [first, widths @ Object::Array(_), tail @ ..] => {
-                new.extend([(*first).clone(), (*widths).clone()]);
+            [first, Object::Array(widths), tail @ ..] => {
+                if widths.len() <= *budget {
+                    *budget -= widths.len();
+                    new.extend([(*first).clone(), widths.clone().into()]);
+                }
                 tail
             }
             [first, last, width, tail @ ..] => {
+                has_ranges = true;
                 // Codes have at most 16 bits. A range over the limit gets the default width.
                 if let (Ok(from @ 0..=0xffff), Ok(to @ 0..=0xffff)) =
                     (first.as_i64(), last.as_i64())
@@ -180,7 +185,9 @@ fn expand_width_ranges(doc: &Document, font: &mut Dictionary, budget: &mut usize
             _ => break,
         };
     }
-    font.set("W", new);
+    if has_ranges {
+        font.set("W", new);
+    }
 }
 
 /// pdf-extract panics when a Type 3 font uses a character outside `FirstChar..=LastChar`.
@@ -264,7 +271,7 @@ fn join_pages(doc: &mut Document) {
     for page in doc.get_pages().into_values() {
         let resources = page_resources(doc, page);
         let mut fonts = HashMap::new();
-        let mixed = collect_fonts(doc, &resources, &mut fonts, &mut HashSet::new());
+        let mixed = collect_fonts(doc, &resources, &mut fonts, &mut HashSet::new(), 0);
         let clash = fonts
             .iter()
             .any(|(name, font)| known.get(name).is_some_and(|k| k != font));
@@ -325,16 +332,30 @@ fn join_pages(doc: &mut Document) {
     doc.trailer.set("Root", root);
 }
 
-/// A page can leave out `Resources` and use the ones of a parent.
-fn page_resources(doc: &Document, page: ObjectId) -> Object {
-    let mut node = doc.get_dictionary(page).ok();
+/// A page can leave out `Resources` and use the ones of a parent. Returns a reference, so
+/// that pages with the same resources share them.
+fn page_resources(doc: &mut Document, page: ObjectId) -> Object {
+    let mut node = page;
     // The limit is for broken files where the parents form a loop
     for _ in 0..64 {
-        let Some(dict) = node else { break };
-        if let Ok(resources) = dict.get(b"Resources") {
-            return resources.clone();
+        let Ok(dict) = doc.get_dictionary(node) else {
+            break;
+        };
+        match dict.get(b"Resources") {
+            Ok(reference @ Object::Reference(_)) => return reference.clone(),
+            Ok(resources) => {
+                let resources = resources.clone();
+                let id = doc.add_object(resources);
+                if let Ok(dict) = doc.get_dictionary_mut(node) {
+                    dict.set("Resources", id);
+                }
+                return id.into();
+            }
+            Err(_) => match dict.get(b"Parent").and_then(Object::as_reference) {
+                Ok(parent) => node = parent,
+                Err(_) => break,
+            },
         }
-        node = resolve(doc, dict, b"Parent").and_then(|p| p.as_dict().ok());
     }
     Dictionary::new().into()
 }
@@ -346,6 +367,7 @@ fn collect_fonts(
     resources: &Object,
     fonts: &mut HashMap<Vec<u8>, Object>,
     seen: &mut HashSet<ObjectId>,
+    depth: usize,
 ) -> bool {
     let Ok(resources) = deref(doc, resources).as_dict() else {
         return false;
@@ -366,7 +388,8 @@ fn collect_fonts(
         }
         let form = deref(doc, form).as_stream();
         if let Ok(resources) = form.and_then(|f| f.dict.get(b"Resources")) {
-            mixed |= collect_fonts(doc, resources, fonts, seen);
+            // Too deep to follow: play safe and keep the page on its own
+            mixed |= depth > 8 || collect_fonts(doc, resources, fonts, seen, depth + 1);
         }
     }
     mixed
@@ -546,6 +569,20 @@ mod tests {
             .map(Vec::len)
             .sum();
         assert_eq!(total, MAX_EXPANDED_WIDTHS);
+    }
+
+    #[test]
+    fn deeply_nested_forms_do_not_overflow_the_stack() {
+        let path = pdf("nested", &["BT /Plain 10 Tf 50 700 Td (ok) Tj ET"], |doc| {
+            let mut form = doc.add_object(stream(b""));
+            for _ in 0..20_000 {
+                let resources = dictionary! { "XObject" => dictionary! { "Next" => form } };
+                let next = dictionary! { "Subtype" => "Form", "Resources" => resources };
+                form = doc.add_object(Stream::new(next, Vec::new()));
+            }
+            (Dictionary::new(), dictionary! { "Next" => form })
+        });
+        assert_eq!(words(&path), ["ok"]);
     }
 
     #[test]
