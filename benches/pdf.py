@@ -7,6 +7,7 @@ and how the word count compares with pdftotext (poppler).
 Prints a Markdown summary and writes per-file numbers to target/bench/pdf.csv.
 Needs pdftotext and pdfinfo. Linux only (peak memory comes from wait4, in KiB).
 """
+import collections
 import csv
 import os
 import re
@@ -19,7 +20,7 @@ import threading
 import time
 from pathlib import Path
 
-WFREQ = "target/release/wfreq"
+WFREQ = os.environ.get("WFREQ", "target/release/wfreq")
 TIMEOUT = 120  # seconds per run
 MEM_CAP = 6 << 30  # address space per run, so one bad PDF cannot exhaust the machine
 
@@ -54,6 +55,18 @@ def words(stderr):
     return int(m[1]) if m else 0
 
 
+def counts(path):
+    """Every word wfreq finds in a file, with its count."""
+    out = subprocess.run([WFREQ, "-f", "csv", "-n", "10000000", path], capture_output=True, text=True).stdout
+    rows = csv.reader(out.splitlines()[1:])
+    return collections.Counter({word: int(n) for _, word, n in rows})
+
+
+def overlap(a, b):
+    """Share of the words that both sides agree on, count by count (Dice), in percent."""
+    return 200 * (a & b).total() / max(a.total() + b.total(), 1)
+
+
 def measure(cmd, runs):
     """Fastest of `runs`; a failing file is not repeated."""
     best = run(cmd)
@@ -77,11 +90,14 @@ def main():
         txt.unlink(missing_ok=True)
         p_state, p_secs, p_mem, _ = measure(["pdftotext", pdf, txt], runs)
         ref = words(run([WFREQ, "-v", txt])[3]) if p_state == "ok" else 0
+        same = overlap(counts(pdf), counts(txt)) if state == p_state == "ok" else 0
+        if state == "ok" and "could not be fully read" in err:
+            state = "partial"
         rows.append(dict(file=pdf.name, mb=round(pdf.stat().st_size / 1e6, 2),
                          pages=int(pages[1]) if pages else 0, status=state,
                          secs=round(secs, 3), mib=round(mem, 1), words=words(err),
                          pdftotext_status=p_state, pdftotext_secs=round(p_secs, 3),
-                         pdftotext_mib=round(p_mem, 1), pdftotext_words=ref,
+                         pdftotext_mib=round(p_mem, 1), pdftotext_words=ref, overlap=round(same, 2),
                          message="" if state == "ok" else err.strip()[-400:]))
         print(f"{state:8} {secs:7.2f}s {mem:7.0f} MiB  {pdf.name}", file=sys.stderr)
     with open(out / "pdf.csv", "w", newline="") as f:
@@ -89,7 +105,7 @@ def main():
         w.writeheader()
         w.writerows(rows)
 
-    ok = [r for r in rows if r["status"] == "ok"]
+    ok = [r for r in rows if r["status"] in ("ok", "partial")]
     print(f"{len(ok)} of {len(rows)} PDFs read, {sum(r['mb'] for r in rows):.0f} MB, "
           f"{sum(r['pages'] for r in rows)} pages\n")
     for state in sorted({r["status"] for r in rows} - {"ok"}):
@@ -102,6 +118,11 @@ def main():
         digits = 2 if key == "secs" else 0
         a, b = (fmt(r[k] for r in ok) for k in (key, "pdftotext_" + key))
         print(f"| {label} | {a:,.{digits}f}{unit} | {b:,.{digits}f}{unit} |")
+    off = [abs(r["words"] / max(r["pdftotext_words"], 1) - 1) for r in ok]
+    print(f"\nWord count within 2% of pdftotext: {sum(x <= .02 for x in off)}, 2% to 6%: "
+          f"{sum(.02 < x <= .06 for x in off)}, more: {sum(x > .06 for x in off)}")
+    print(f"Word overlap with pdftotext: median {statistics.median(r['overlap'] for r in ok):.1f}%, "
+          f"lowest {min(r['overlap'] for r in ok):.1f}%")
 
 
 if __name__ == "__main__":
