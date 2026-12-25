@@ -129,9 +129,41 @@ fn repair_object(doc: &Document, object: &mut Object) {
 fn repair_font(doc: &Document, font: &mut Dictionary) {
     let subtype = font.get(b"Subtype").and_then(Object::as_name);
     match subtype.unwrap_or_default() {
+        b"CIDFontType0" | b"CIDFontType2" => expand_width_ranges(doc, font),
         b"Type3" => fill_type3_widths(doc, font),
         _ => {}
     }
+}
+
+/// Widths come as `first [w1 w2 ...]` or `first last w`. pdf-extract reads the second
+/// form as an empty range, so those letters get no width and every one of them looks
+/// like a separate word. Rewrite it as the first form.
+fn expand_width_ranges(doc: &Document, font: &mut Dictionary) {
+    let Some(old) = resolve(doc, font, b"W").and_then(|w| w.as_array().ok()) else {
+        return;
+    };
+    let old: Vec<&Object> = old.iter().map(|o| deref(doc, o)).collect();
+    let mut new: Vec<Object> = Vec::with_capacity(old.len());
+    let mut rest = &old[..];
+    loop {
+        rest = match rest {
+            [first, widths @ Object::Array(_), tail @ ..] => {
+                new.extend([(*first).clone(), (*widths).clone()]);
+                tail
+            }
+            [first, last, width, tail @ ..] => {
+                if let (Ok(from), Ok(to)) = (first.as_i64(), last.as_i64()) {
+                    // Character codes have at most 16 bits; a broken file could claim more
+                    let count =
+                        to.saturating_sub(from).saturating_add(1).clamp(0, 1 << 16) as usize;
+                    new.extend([(*first).clone(), vec![(*width).clone(); count].into()]);
+                }
+                tail
+            }
+            _ => break,
+        };
+    }
+    font.set("W", new);
 }
 
 /// pdf-extract panics when a Type 3 font uses a character outside `FirstChar..=LastChar`.
@@ -257,6 +289,32 @@ mod tests {
             },
         );
         assert_eq!(words(&path), ["before", "after"]);
+    }
+
+    #[test]
+    fn letters_with_range_widths_stay_in_one_word() {
+        // Each letter is placed on its own, 5 units apart, in a font where all are 500 wide
+        let path = pdf(
+            "ranges",
+            &[
+                "BT /Mono 10 Tf 50 700 Td <0001> Tj 5 0 Td <0002> Tj 5 0 Td <0003> Tj 15 0 Td <0001> Tj ET",
+            ],
+            |doc| {
+                let map = doc.add_object(to_unicode(4, &[(1, "c"), (2, "a"), (3, "t")]));
+                let cid = doc.add_object(dictionary! {
+                    "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "Mono", "DW" => 0,
+                    "FontDescriptor" => dictionary! { "Type" => "FontDescriptor" },
+                    "W" => vec![1.into(), 3.into(), 500.into()],
+                });
+                let font = dictionary! {
+                    "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "Mono",
+                    "Encoding" => "Identity-H", "ToUnicode" => map,
+                    "DescendantFonts" => vec![cid.into()],
+                };
+                (dictionary! { "Mono" => font }, Dictionary::new())
+            },
+        );
+        assert_eq!(words(&path), ["cat", "c"]);
     }
 
     #[test]
