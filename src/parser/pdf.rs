@@ -131,6 +131,7 @@ fn repair_font(doc: &Document, font: &mut Dictionary) {
     match subtype.unwrap_or_default() {
         b"CIDFontType0" | b"CIDFontType2" => expand_width_ranges(doc, font),
         b"Type3" => fill_type3_widths(doc, font),
+        b"Type1" | b"MMType1" => add_missing_encoding(doc, font),
         _ => {}
     }
 }
@@ -182,6 +183,22 @@ fn fill_type3_widths(doc: &Document, font: &mut Dictionary) {
     font.set("Widths", widths);
 }
 
+/// A Type 1 font may leave out `Encoding` and use the one inside its font file.
+/// pdf-extract then panics on a character it finds in neither place, so add an empty
+/// encoding for it to fall back on. It still prefers the font's own table.
+fn add_missing_encoding(doc: &Document, font: &mut Dictionary) {
+    let descriptor = resolve(doc, font, b"FontDescriptor").and_then(|d| d.as_dict().ok());
+    // Older Type 1 font files are read correctly, and an Encoding would override them
+    let has_type1_file = descriptor.is_some_and(|d| d.has(b"FontFile"));
+
+    if !font.has(b"Encoding") && !has_type1_file {
+        font.set(
+            "Encoding",
+            dictionary! { "Differences" => Vec::<Object>::new() },
+        );
+    }
+}
+
 fn deref<'a>(doc: &'a Document, object: &'a Object) -> &'a Object {
     doc.dereference(object).map_or(object, |(_, o)| o)
 }
@@ -199,7 +216,7 @@ fn is_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pdf_extract::{Stream, dictionary};
+    use pdf_extract::{ObjectId, Stream, dictionary};
     use std::path::PathBuf;
 
     fn stream(content: &[u8]) -> Object {
@@ -334,6 +351,25 @@ mod tests {
             },
         );
         assert_eq!(words(&path), ["xyz"]);
+    }
+
+    fn type1(descriptor: Dictionary, map: ObjectId) -> Dictionary {
+        dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Embedded",
+            "ToUnicode" => map, "FontDescriptor" => descriptor,
+            "FirstChar" => 65, "LastChar" => 66, "Widths" => vec![500.into(), 500.into()],
+        }
+    }
+
+    #[test]
+    fn type1_font_without_an_encoding_is_read() {
+        // B is not in the ToUnicode table and the font has no Encoding to fall back on
+        let path = pdf("noenc", &["BT /F 10 Tf 50 700 Td (AB) Tj ET"], |doc| {
+            let map = doc.add_object(to_unicode(2, &[(65, "A")]));
+            let font = type1(dictionary! { "Type" => "FontDescriptor" }, map);
+            (dictionary! { "F" => font }, Dictionary::new())
+        });
+        assert_eq!(words(&path), ["AB"]);
     }
 
     #[test]
