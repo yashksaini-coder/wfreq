@@ -2,14 +2,15 @@
 //!
 //! `pdf-extract` panics on, or misreads, some valid PDFs. [`repair`] changes the
 //! loaded document so it never meets the cases we know about, and [`guarded`]
-//! catches the panics we do not know about yet.
+//! catches the panics we do not know about yet. [`join_pages`] makes it faster.
 
 use crate::error::CliError;
 use pdf_extract::{
-    Dictionary, Document, Object, OutputError, PlainTextOutput, Stream, dictionary, output_doc,
-    output_doc_page,
+    Dictionary, Document, Object, ObjectId, OutputError, PlainTextOutput, Stream, dictionary,
+    output_doc, output_doc_page,
 };
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Once;
@@ -30,6 +31,8 @@ pub fn parse(file_path: &Path) -> Result<String, CliError> {
     })
     .map_err(parse_error)?;
     repair(&mut doc);
+    let root = doc.trailer.get(b"Root").cloned();
+    join_pages(&mut doc);
 
     let mut text = String::new();
     if guarded(|| output_doc(&doc, &mut PlainTextOutput::new(&mut text))).is_err() {
@@ -37,6 +40,9 @@ pub fn parse(file_path: &Path) -> Result<String, CliError> {
         // ponytail: each call lists all the pages again, so this is quadratic in the page
         // count. Fine for a fallback; build a one-page document per call if it gets slow.
         text.clear();
+        if let Ok(root) = root {
+            doc.trailer.set("Root", root);
+        }
         let pages = doc.get_pages();
         let mut last_error = None;
         let mut failed = 0;
@@ -227,6 +233,119 @@ fn has_broken_cff(doc: &Document, descriptor: &Dictionary) -> bool {
     .is_err()
 }
 
+/// pdf-extract forgets its fonts after every page, and loading them again was most of the
+/// running time (one book has 16 fonts and loaded them 19,595 times). It keeps them while
+/// a page draws other content, so build pages that each draw many of the original ones.
+///
+/// Fonts are remembered by name, and a name can mean another font on another page. A new
+/// group starts whenever that happens.
+fn join_pages(doc: &mut Document) {
+    let mut groups: Vec<Dictionary> = Vec::new();
+    let mut known = HashMap::new();
+    let mut previous_mixed = false;
+    for page in doc.get_pages().into_values() {
+        let resources = page_resources(doc, page);
+        let mut fonts = HashMap::new();
+        let mixed = collect_fonts(doc, &resources, &mut fonts, 0);
+        let clash = fonts
+            .iter()
+            .any(|(name, font)| known.get(name).is_some_and(|k| k != font));
+        if groups.is_empty() || clash || mixed || previous_mixed {
+            groups.push(Dictionary::new());
+            known.clear();
+        }
+        known.extend(fonts);
+        previous_mixed = mixed;
+
+        let mut content = match doc.get_page_contents(page)[..] {
+            // Usually one stream, which can stay compressed
+            [id] => doc.get_object(id).and_then(Object::as_stream).cloned(),
+            _ => doc
+                .get_page_content(page)
+                .map(|data| Stream::new(Dictionary::new(), data)),
+        }
+        .unwrap_or_else(|_| Stream::new(Dictionary::new(), Vec::new()));
+        content.dict.set("Resources", resources);
+        let content = doc.add_object(content);
+        if let Some(group) = groups.last_mut() {
+            group.set(format!("P{}", group.len()), content);
+        }
+    }
+
+    let space = dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    };
+    let kids: Vec<Object> = groups
+        .into_iter()
+        .map(|group| {
+            // Write a space after each page, so a page break always ends a word
+            let draw_all: String = (0..group.len())
+                .map(|i| format!("/P{i} Do BT /WfreqSpace 1 Tf ( ) Tj ET\n"))
+                .collect();
+            let content = doc.add_object(Stream::new(Dictionary::new(), draw_all.into_bytes()));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! {
+                    "XObject" => group,
+                    "Font" => dictionary! { "WfreqSpace" => space.clone() },
+                },
+                "Contents" => content,
+            })
+            .into()
+        })
+        .collect();
+    let pages = doc.add_object(dictionary! {
+        "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids,
+    });
+    let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", root);
+}
+
+/// A page can leave out `Resources` and use the ones of a parent.
+fn page_resources(doc: &Document, page: ObjectId) -> Object {
+    let mut node = doc.get_dictionary(page).ok();
+    // The limit is for broken files where the parents form a loop
+    for _ in 0..64 {
+        let Some(dict) = node else { break };
+        if let Ok(resources) = dict.get(b"Resources") {
+            return resources.clone();
+        }
+        node = resolve(doc, dict, b"Parent").and_then(|p| p.as_dict().ok());
+    }
+    Dictionary::new().into()
+}
+
+/// Adds every font that `resources` and the forms inside it name to `fonts`.
+/// Returns true if one name stands for two different fonts.
+fn collect_fonts(
+    doc: &Document,
+    resources: &Object,
+    fonts: &mut HashMap<Vec<u8>, Object>,
+    depth: usize,
+) -> bool {
+    let Ok(resources) = deref(doc, resources).as_dict() else {
+        return false;
+    };
+    let entries = |key| resolve(doc, resources, key).and_then(|d| d.as_dict().ok());
+    let mut mixed = false;
+    for (name, font) in entries(b"Font").into_iter().flatten() {
+        let old = fonts.insert(name.clone(), font.clone());
+        mixed |= old.is_some_and(|old| old != *font);
+    }
+    for (_, form) in entries(b"XObject").into_iter().flatten() {
+        let Ok(form) = deref(doc, form).as_stream() else {
+            continue;
+        };
+        if let Ok(resources) = form.dict.get(b"Resources") {
+            // Too deep to follow (or a loop): play safe and keep the page on its own
+            mixed |= depth > 8 || collect_fonts(doc, resources, fonts, depth + 1);
+        }
+    }
+    mixed
+}
+
 /// PDFs often store "fi" and similar pairs as one character, which would make "ﬁrst"
 /// and "first" two different words.
 fn expand_ligatures(text: &str) -> String {
@@ -262,7 +381,7 @@ fn is_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pdf_extract::{ObjectId, Stream, dictionary};
+    use pdf_extract::{Stream, dictionary};
     use std::path::PathBuf;
 
     fn stream(content: &[u8]) -> Object {
@@ -465,6 +584,26 @@ mod tests {
         let error = parse(&path).unwrap_err().to_string();
         std::fs::remove_file(&path).unwrap();
         assert!(error.starts_with("cannot parse"), "{error}");
+    }
+
+    #[test]
+    fn a_font_name_can_mean_another_font_on_the_next_page() {
+        let show = "BT /F 10 Tf 50 700 Td (A) Tj ET";
+        let path = pdf("fontnames", &[show, show, show], |doc| {
+            let map = doc.add_object(to_unicode(2, &[(65, "same")]));
+            let font = type1(dictionary! { "Type" => "FontDescriptor" }, map);
+            (dictionary! { "F" => font }, Dictionary::new())
+        });
+        // Give the second page its own font under the same name
+        let mut doc = Document::load(&path).unwrap();
+        let map = doc.add_object(to_unicode(2, &[(65, "other")]));
+        let font = type1(dictionary! { "Type" => "FontDescriptor" }, map);
+        let page = doc.get_pages()[&2];
+        let resources = dictionary! { "Font" => dictionary! { "F" => font } };
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set("Resources", resources);
+        doc.save(&path).unwrap();
+        assert_eq!(words(&path), ["same", "other", "same"]);
     }
 
     #[test]
