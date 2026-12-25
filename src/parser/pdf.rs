@@ -60,7 +60,7 @@ pub fn parse(file_path: &Path) -> Result<String, CliError> {
             );
         }
     }
-    Ok(text)
+    Ok(expand_ligatures(&text))
 }
 
 /// Runs `f` and turns a panic inside it into an error, without printing the panic.
@@ -225,6 +225,24 @@ fn has_broken_cff(doc: &Document, descriptor: &Dictionary) -> bool {
         Ok(())
     })
     .is_err()
+}
+
+/// PDFs often store "fi" and similar pairs as one character, which would make "ﬁrst"
+/// and "first" two different words.
+fn expand_ligatures(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn deref<'a>(doc: &'a Document, object: &'a Object) -> &'a Object {
@@ -447,5 +465,15 @@ mod tests {
         let error = parse(&path).unwrap_err().to_string();
         std::fs::remove_file(&path).unwrap();
         assert!(error.starts_with("cannot parse"), "{error}");
+    }
+
+    #[test]
+    fn ligatures_become_plain_letters() {
+        let path = pdf("ligature", &["BT /F 10 Tf 50 700 Td (AB) Tj ET"], |doc| {
+            let map = doc.add_object(to_unicode(2, &[(65, "\u{fb01}"), (66, "t")]));
+            let font = type1(dictionary! { "Type" => "FontDescriptor" }, map);
+            (dictionary! { "F" => font }, Dictionary::new())
+        });
+        assert_eq!(words(&path), ["fit"]);
     }
 }
