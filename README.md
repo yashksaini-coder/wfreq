@@ -102,7 +102,7 @@ When you give one file, any problem with it is an error. When you give several f
 
 - not exist or not be readable (the reason is shown, for example "Permission denied")
 - not be valid UTF-8 text
-- be a broken PDF or DOCX
+- be a broken PDF or DOCX (if only some pages of a PDF are broken, the rest is still counted, with a warning)
 - be empty (0 bytes, or only spaces and new lines)
 - have a type that is not supported
 
@@ -207,37 +207,27 @@ CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the te
 
 ## PDF test report
 
-wfreq 0.2.1 on 78 real PDFs: technical books, papers and guides, 704 MB and 28,155 pages in total. `pdftotext` (poppler) read all 78 and is the reference here.
+wfreq 0.2.2 on 78 real PDFs: technical books, papers and guides, 704 MB and 28,155 pages in total. `pdftotext` (poppler) is the reference.
 
-| Result | PDFs |
-| --- | ---: |
-| Read, word count within 2% of `pdftotext` | 59 |
-| Read, word count 2% to 6% off | 3 |
-| Read, but words split into pieces (count 1.5x to 1.9x too high) | 3 |
-| **Crashed** | **13** |
+| | wfreq 0.2.1 | wfreq 0.2.2 | pdftotext |
+| --- | ---: | ---: | ---: |
+| PDFs read | 65 of 78 | **78 of 78** | 78 of 78 |
+| Word count within 2% of `pdftotext` | 59 | **75** | |
+| Total time | crashed | **37.1 s** | 52.1 s |
+| Median time per file | | **0.19 s** | 0.41 s |
+| Slowest file | | **3.5 s** | 6.7 s |
+| Median peak memory | | 35 MiB | **22 MiB** |
+| Highest peak memory | | 239 MiB | **69 MiB** |
 
-Time and memory on the 65 PDFs that wfreq could read (434 MB, 21,554 pages):
-
-| | wfreq | pdftotext |
-| --- | ---: | ---: |
-| Total time | 77.1 s | 34.1 s |
-| Median time per file | 0.56 s | 0.28 s |
-| Slowest file (4,492 pages) | 11.7 s | 3.0 s |
-| Median peak memory | 25 MiB | 21 MiB |
-| Highest peak memory | 236 MiB | 69 MiB |
-
-46 of the 65 finished in under a second. Overall wfreq took 2.3x as long as `pdftotext`, although its time also includes counting the words.
-
-**Known problems with PDFs**
-
-- **Crashes:** the panics happen inside the PDF libraries ([pdf-extract](https://crates.io/crates/pdf-extract) 0.12.1 and its dependencies), 7 of the 13 at the same line. wfreq does not catch them, so one such PDF also stops a whole folder run with no results.
-- **Split words:** in 3 books, words came out in pieces, so single letters like `e` and `t` topped the list.
-- **Workaround:** `pdftotext book.pdf - | wfreq -`
+- wfreq is faster on 64 of the 78 files. `pdftotext` uses less memory, and it also works out the reading order, which wfreq does not need.
+- The word lists overlap by 98.9% (median). The 3 files that are more than 2% off (up to 5.3%) are full of formulas, where the two tools split symbols differently.
+- The full story, with every bug, its cause and its fix: [I tested my Rust CLI on 78 real PDFs and 13 of them crashed it](https://github.com/yashksaini-coder/wfreq/blob/main/blog/testing-wfreq-on-78-pdfs.md).
 
 <details>
 <summary>Setup and how to run it yourself</summary>
 
-- Fastest of 3 runs per file, each file in its own process, one at a time. Files that crashed were run once.
+- Fastest of 3 runs per file, each file in its own process, one at a time.
+- Both sides are counted by wfreq, so differences come only from reading the PDF.
 - **Machine:** Intel Core i7-13620H, 23 GiB RAM, Linux 7.3.10, rustc 1.100.1, pdftotext 26.11.0.
 - **Run it on your own PDFs** (Linux, needs python3, pdftotext and pdfinfo): `cargo build --release && python3 benches/pdf.py <folder>`. It prints a summary and writes the numbers for each file to `target/bench/pdf.csv`.
 
