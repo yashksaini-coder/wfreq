@@ -109,6 +109,7 @@ fn repair_object(doc: &Document, object: &mut Object) {
         Object::Array(items) => items.iter_mut().for_each(|o| repair_object(doc, o)),
         Object::Dictionary(dict) => {
             dict.iter_mut().for_each(|(_, o)| repair_object(doc, o));
+            repair_font(doc, dict);
         }
         // pdf-extract runs everything a page draws as page commands, even the pixels of
         // an image. Images hold no text, so swap each one for an empty drawing.
@@ -125,6 +126,38 @@ fn repair_object(doc: &Document, object: &mut Object) {
     }
 }
 
+fn repair_font(doc: &Document, font: &mut Dictionary) {
+    let subtype = font.get(b"Subtype").and_then(Object::as_name);
+    match subtype.unwrap_or_default() {
+        b"Type3" => fill_type3_widths(doc, font),
+        _ => {}
+    }
+}
+
+/// pdf-extract panics when a Type 3 font uses a character outside `FirstChar..=LastChar`.
+/// Give all 256 characters a width: 0 for the ones the font leaves out.
+fn fill_type3_widths(doc: &Document, font: &mut Dictionary) {
+    let first = resolve(doc, font, b"FirstChar").and_then(|o| o.as_i64().ok());
+    let mut widths = vec![Object::Integer(0); 256];
+    if let Some(old) = resolve(doc, font, b"Widths").and_then(|w| w.as_array().ok()) {
+        let first = first.and_then(|f| usize::try_from(f).ok()).unwrap_or(0);
+        for (slot, width) in widths.iter_mut().skip(first).zip(old) {
+            *slot = deref(doc, width).clone();
+        }
+    }
+    font.set("FirstChar", 0);
+    font.set("LastChar", 255);
+    font.set("Widths", widths);
+}
+
+fn deref<'a>(doc: &'a Document, object: &'a Object) -> &'a Object {
+    doc.dereference(object).map_or(object, |(_, o)| o)
+}
+
+fn resolve<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
+    dict.get(key).ok().map(|o| deref(doc, o))
+}
+
 fn is_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
     dict.get(key)
         .and_then(Object::as_name)
@@ -139,6 +172,23 @@ mod tests {
 
     fn stream(content: &[u8]) -> Object {
         Stream::new(Dictionary::new(), content.to_vec()).into()
+    }
+
+    /// A ToUnicode table that maps each (code, text) pair. `digits` is the code length in hex.
+    fn to_unicode(digits: usize, pairs: &[(u32, &str)]) -> Object {
+        let max = "F".repeat(digits);
+        let min = "0".repeat(digits);
+        let mut cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             1 begincodespacerange\n<{min}> <{max}>\nendcodespacerange\n{} beginbfchar\n",
+            pairs.len()
+        );
+        for (code, text) in pairs {
+            let hex: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+            cmap += &format!("<{code:0digits$X}> <{hex}>\n");
+        }
+        cmap += "endbfchar\nendcmap\nend\nend\n";
+        stream(cmap.as_bytes())
     }
 
     /// Saves a PDF with one page per content stream and returns its path.
@@ -207,6 +257,25 @@ mod tests {
             },
         );
         assert_eq!(words(&path), ["before", "after"]);
+    }
+
+    #[test]
+    fn type3_character_without_a_width_is_read() {
+        let path = pdf(
+            "type3",
+            &["BT /T3 10 Tf 50 700 Td (\\000AB) Tj ET"],
+            |doc| {
+                let map = doc.add_object(to_unicode(2, &[(0, "x"), (65, "y"), (66, "z")]));
+                let font = dictionary! {
+                    "Type" => "Font", "Subtype" => "Type3", "ToUnicode" => map,
+                    "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into()],
+                    "Encoding" => dictionary! { "Differences" => Vec::<Object>::new() },
+                    "FirstChar" => 65, "LastChar" => 66, "Widths" => vec![500.into(), 500.into()],
+                };
+                (dictionary! { "T3" => font }, Dictionary::new())
+            },
+        );
+        assert_eq!(words(&path), ["xyz"]);
     }
 
     #[test]
