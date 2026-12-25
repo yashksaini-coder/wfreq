@@ -190,13 +190,41 @@ fn add_missing_encoding(doc: &Document, font: &mut Dictionary) {
     let descriptor = resolve(doc, font, b"FontDescriptor").and_then(|d| d.as_dict().ok());
     // Older Type 1 font files are read correctly, and an Encoding would override them
     let has_type1_file = descriptor.is_some_and(|d| d.has(b"FontFile"));
+    let without_file = descriptor.filter(|d| has_broken_cff(doc, d)).map(|d| {
+        let mut d = d.clone();
+        d.remove(b"FontFile3");
+        d
+    });
 
+    if let Some(descriptor) = without_file {
+        font.set("FontDescriptor", descriptor);
+    }
     if !font.has(b"Encoding") && !has_type1_file {
         font.set(
             "Encoding",
             dictionary! { "Differences" => Vec::<Object>::new() },
         );
     }
+}
+
+/// True if reading the embedded CFF font would panic, for example because its encoding
+/// lists more characters than the font has glyphs.
+fn has_broken_cff(doc: &Document, descriptor: &Dictionary) -> bool {
+    let Some(file) = resolve(doc, descriptor, b"FontFile3").and_then(|f| f.as_stream().ok()) else {
+        return false;
+    };
+    if !is_name(&file.dict, b"Subtype", b"Type1C") {
+        return false;
+    }
+    let data = file
+        .decompressed_content()
+        .unwrap_or_else(|_| file.content.clone());
+    guarded(|| {
+        let table = cff_parser::Table::parse(&data).expect("a CFF font");
+        table.encoding.get_code_to_sid_table(&table.charset);
+        Ok(())
+    })
+    .is_err()
 }
 
 fn deref<'a>(doc: &'a Document, object: &'a Object) -> &'a Object {
@@ -370,6 +398,34 @@ mod tests {
             (dictionary! { "F" => font }, Dictionary::new())
         });
         assert_eq!(words(&path), ["AB"]);
+    }
+
+    #[test]
+    fn embedded_cff_font_with_more_codes_than_glyphs_is_read() {
+        #[rustfmt::skip]
+        let cff = vec![
+            1, 0, 4, 1,                   // header
+            0, 1, 1, 1, 2, b'F',          // name index: "F"
+            0, 1, 1, 1, 13,               // top dict index, 12 bytes
+            28, 0, 34, 15,                //   charset at 34
+            28, 0, 31, 16,                //   Encoding at 31
+            28, 0, 36, 17,                //   CharStrings at 36
+            0, 0,                         // string index: empty
+            0, 0,                         // global subr index: empty
+            0, 1, 65,                     // encoding format 0: one code, 'A'
+            0, 0,                         // charset format 0: no glyphs, then padding
+            0, 1, 1, 1, 2, 14,            // CharStrings: only .notdef
+        ];
+        let path = pdf("cff", &["BT /F 10 Tf 50 700 Td (A) Tj ET"], |doc| {
+            let map = doc.add_object(to_unicode(2, &[(65, "A")]));
+            let file = doc.add_object(Stream::new(dictionary! { "Subtype" => "Type1C" }, cff));
+            let font = type1(
+                dictionary! { "Type" => "FontDescriptor", "FontFile3" => file },
+                map,
+            );
+            (dictionary! { "F" => font }, Dictionary::new())
+        });
+        assert_eq!(words(&path), ["A"]);
     }
 
     #[test]
