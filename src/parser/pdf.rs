@@ -162,9 +162,16 @@ fn expand_width_ranges(doc: &Document, font: &mut Dictionary, budget: &mut usize
     loop {
         rest = match rest {
             [first, Object::Array(widths), tail @ ..] => {
-                if widths.len() <= *budget {
-                    *budget -= widths.len();
-                    new.extend([(*first).clone(), widths.clone().into()]);
+                if let Ok(first) = first.as_i64()
+                    && widths.len() < *budget
+                {
+                    *budget -= widths.len() + 1;
+                    let number = |o| match deref(doc, o) {
+                        width if is_number(width) => width.clone(),
+                        _ => Object::Integer(0),
+                    };
+                    let widths: Vec<Object> = widths.iter().map(number).collect();
+                    new.extend([first.into(), widths.into()]);
                 }
                 tail
             }
@@ -174,10 +181,10 @@ fn expand_width_ranges(doc: &Document, font: &mut Dictionary, budget: &mut usize
                 if let (Ok(from @ 0..=0xffff), Ok(to @ 0..=0xffff)) =
                     (first.as_i64(), last.as_i64())
                     && let Ok(count) = usize::try_from(to - from + 1)
-                    && count <= *budget
+                    && count < *budget
                     && is_number(width)
                 {
-                    *budget -= count;
+                    *budget -= count + 1;
                     new.extend([from.into(), vec![(*width).clone(); count].into()]);
                 }
                 tail
@@ -568,7 +575,7 @@ mod tests {
             .filter_map(|o| o.as_array().ok())
             .map(Vec::len)
             .sum();
-        assert_eq!(total, MAX_EXPANDED_WIDTHS);
+        assert!(total <= MAX_EXPANDED_WIDTHS);
     }
 
     #[test]
