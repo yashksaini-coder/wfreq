@@ -1,6 +1,6 @@
 [package]
 name = "wfreq"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Show the top N most frequent words in .txt, .md, .pdf and .docx files, folders or stdin"
@@ -9,7 +9,7 @@ repository = "https://github.com/yashksaini-coder/wordfreq"
 readme = "README.md"
 keywords = ["word-frequency", "cli", "text", "pdf", "docx"]
 categories = ["command-line-utilities", "text-processing"]
-exclude = ["files/", "docs/", ".github/", ".remember/"]
+exclude = ["files/", "docs/", ".github/", ".remember/", "blog/"]
 
 [dependencies]
 cff-parser = "0.2.0"
