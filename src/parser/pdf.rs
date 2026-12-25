@@ -10,7 +10,7 @@ use pdf_extract::{
     output_doc, output_doc_page,
 };
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Once;
@@ -96,26 +96,32 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, OutputError>) -> Result<T, String> {
     }
 }
 
+/// The most widths to write out for one document. Real files need a few thousand; without
+/// a limit, a tiny broken or hostile file could ask for billions.
+const MAX_EXPANDED_WIDTHS: usize = 1 << 20;
+
 /// Rewrites the parts of a PDF that `pdf-extract` cannot handle.
 fn repair(doc: &mut Document) {
     let ids: Vec<_> = doc.objects.keys().copied().collect();
+    let mut budget = MAX_EXPANDED_WIDTHS;
     for id in ids {
         // Taken out while it is changed, so the rest of the document can still be read
         let Some(slot) = doc.objects.get_mut(&id) else {
             continue;
         };
         let mut object = std::mem::replace(slot, Object::Null);
-        repair_object(doc, &mut object);
+        repair_object(doc, &mut object, &mut budget);
         doc.objects.insert(id, object);
     }
 }
 
-fn repair_object(doc: &Document, object: &mut Object) {
+fn repair_object(doc: &Document, object: &mut Object, budget: &mut usize) {
     match object {
-        Object::Array(items) => items.iter_mut().for_each(|o| repair_object(doc, o)),
+        Object::Array(items) => items.iter_mut().for_each(|o| repair_object(doc, o, budget)),
         Object::Dictionary(dict) => {
-            dict.iter_mut().for_each(|(_, o)| repair_object(doc, o));
-            repair_font(doc, dict);
+            dict.iter_mut()
+                .for_each(|(_, o)| repair_object(doc, o, budget));
+            repair_font(doc, dict, budget);
         }
         // pdf-extract runs everything a page draws as page commands, even the pixels of
         // an image. Images hold no text, so swap each one for an empty drawing.
@@ -126,16 +132,16 @@ fn repair_object(doc: &Document, object: &mut Object) {
             stream
                 .dict
                 .iter_mut()
-                .for_each(|(_, o)| repair_object(doc, o));
+                .for_each(|(_, o)| repair_object(doc, o, budget));
         }
         _ => {}
     }
 }
 
-fn repair_font(doc: &Document, font: &mut Dictionary) {
+fn repair_font(doc: &Document, font: &mut Dictionary, budget: &mut usize) {
     let subtype = font.get(b"Subtype").and_then(Object::as_name);
     match subtype.unwrap_or_default() {
-        b"CIDFontType0" | b"CIDFontType2" => expand_width_ranges(doc, font),
+        b"CIDFontType0" | b"CIDFontType2" => expand_width_ranges(doc, font, budget),
         b"Type3" => fill_type3_widths(doc, font),
         b"Type1" | b"MMType1" => add_missing_encoding(doc, font),
         _ => {}
@@ -145,7 +151,7 @@ fn repair_font(doc: &Document, font: &mut Dictionary) {
 /// Widths come as `first [w1 w2 ...]` or `first last w`. pdf-extract reads the second
 /// form as an empty range, so those letters get no width and every one of them looks
 /// like a separate word. Rewrite it as the first form.
-fn expand_width_ranges(doc: &Document, font: &mut Dictionary) {
+fn expand_width_ranges(doc: &Document, font: &mut Dictionary, budget: &mut usize) {
     let Some(old) = resolve(doc, font, b"W").and_then(|w| w.as_array().ok()) else {
         return;
     };
@@ -159,11 +165,15 @@ fn expand_width_ranges(doc: &Document, font: &mut Dictionary) {
                 tail
             }
             [first, last, width, tail @ ..] => {
-                if let (Ok(from), Ok(to)) = (first.as_i64(), last.as_i64()) {
-                    // Character codes have at most 16 bits; a broken file could claim more
-                    let count =
-                        to.saturating_sub(from).saturating_add(1).clamp(0, 1 << 16) as usize;
-                    new.extend([(*first).clone(), vec![(*width).clone(); count].into()]);
+                // Codes have at most 16 bits. A range over the limit gets the default width.
+                if let (Ok(from @ 0..=0xffff), Ok(to @ 0..=0xffff)) =
+                    (first.as_i64(), last.as_i64())
+                    && let Ok(count) = usize::try_from(to - from + 1)
+                    && count <= *budget
+                    && is_number(width)
+                {
+                    *budget -= count;
+                    new.extend([from.into(), vec![(*width).clone(); count].into()]);
                 }
                 tail
             }
@@ -181,7 +191,10 @@ fn fill_type3_widths(doc: &Document, font: &mut Dictionary) {
     if let Some(old) = resolve(doc, font, b"Widths").and_then(|w| w.as_array().ok()) {
         let first = first.and_then(|f| usize::try_from(f).ok()).unwrap_or(0);
         for (slot, width) in widths.iter_mut().skip(first).zip(old) {
-            *slot = deref(doc, width).clone();
+            let width = deref(doc, width);
+            if is_number(width) {
+                *slot = width.clone();
+            }
         }
     }
     font.set("FirstChar", 0);
@@ -233,6 +246,10 @@ fn has_broken_cff(doc: &Document, descriptor: &Dictionary) -> bool {
     .is_err()
 }
 
+/// The most page content, in bytes, that `join_pages` may copy. Only a file whose pages all
+/// share the same large content should get near it.
+const MAX_COPIED_CONTENT: usize = 256 << 20;
+
 /// pdf-extract forgets its fonts after every page, and loading them again was most of the
 /// running time (one book has 16 fonts and loaded them 19,595 times). It keeps them while
 /// a page draws other content, so build pages that each draw many of the original ones.
@@ -243,10 +260,11 @@ fn join_pages(doc: &mut Document) {
     let mut groups: Vec<Dictionary> = Vec::new();
     let mut known = HashMap::new();
     let mut previous_mixed = false;
+    let mut copied = 0;
     for page in doc.get_pages().into_values() {
         let resources = page_resources(doc, page);
         let mut fonts = HashMap::new();
-        let mixed = collect_fonts(doc, &resources, &mut fonts, 0);
+        let mixed = collect_fonts(doc, &resources, &mut fonts, &mut HashSet::new());
         let clash = fonts
             .iter()
             .any(|(name, font)| known.get(name).is_some_and(|k| k != font));
@@ -265,6 +283,10 @@ fn join_pages(doc: &mut Document) {
                 .map(|data| Stream::new(Dictionary::new(), data)),
         }
         .unwrap_or_else(|_| Stream::new(Dictionary::new(), Vec::new()));
+        copied += content.content.len();
+        if copied > MAX_COPIED_CONTENT {
+            return; // The pages still work as they are, only slower
+        }
         content.dict.set("Resources", resources);
         let content = doc.add_object(content);
         if let Some(group) = groups.last_mut() {
@@ -323,7 +345,7 @@ fn collect_fonts(
     doc: &Document,
     resources: &Object,
     fonts: &mut HashMap<Vec<u8>, Object>,
-    depth: usize,
+    seen: &mut HashSet<ObjectId>,
 ) -> bool {
     let Ok(resources) = deref(doc, resources).as_dict() else {
         return false;
@@ -335,12 +357,16 @@ fn collect_fonts(
         mixed |= old.is_some_and(|old| old != *font);
     }
     for (_, form) in entries(b"XObject").into_iter().flatten() {
-        let Ok(form) = deref(doc, form).as_stream() else {
+        // Forms can share or contain each other, so look at each one only once
+        let Ok(id) = form.as_reference() else {
             continue;
         };
-        if let Ok(resources) = form.dict.get(b"Resources") {
-            // Too deep to follow (or a loop): play safe and keep the page on its own
-            mixed |= depth > 8 || collect_fonts(doc, resources, fonts, depth + 1);
+        if !seen.insert(id) {
+            continue;
+        }
+        let form = deref(doc, form).as_stream();
+        if let Ok(resources) = form.and_then(|f| f.dict.get(b"Resources")) {
+            mixed |= collect_fonts(doc, resources, fonts, seen);
         }
     }
     mixed
@@ -370,6 +396,10 @@ fn deref<'a>(doc: &'a Document, object: &'a Object) -> &'a Object {
 
 fn resolve<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
     dict.get(key).ok().map(|o| deref(doc, o))
+}
+
+fn is_number(object: &Object) -> bool {
+    matches!(object, Object::Integer(_) | Object::Real(_))
 }
 
 fn is_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
@@ -497,6 +527,25 @@ mod tests {
             },
         );
         assert_eq!(words(&path), ["cat", "c"]);
+    }
+
+    #[test]
+    fn huge_width_ranges_are_not_written_out() {
+        let ranges: Vec<Object> = (0..1000)
+            .flat_map(|_| [0.into(), 0xffff.into(), 500.into()])
+            .collect();
+        let mut doc = Document::with_version("1.5");
+        let font = doc.add_object(dictionary! { "Subtype" => "CIDFontType2", "W" => ranges });
+        repair(&mut doc);
+        let widths = doc.get_dictionary(font).unwrap().get(b"W").unwrap();
+        let total: usize = widths
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o.as_array().ok())
+            .map(Vec::len)
+            .sum();
+        assert_eq!(total, MAX_EXPANDED_WIDTHS);
     }
 
     #[test]
